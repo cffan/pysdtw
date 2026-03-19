@@ -8,7 +8,7 @@ import torch
 import torch.nn.utils.rnn as rnn
 from typing import Callable, Union, Tuple
 
-from .sdtw_cuda import SoftDTWcuda
+from .sdtw_cuda import DEFAULT_MAX_THREADS_PER_BLOCK, SoftDTWcuda
 from .sdtw_cpu import SoftDTWcpu
 from .distance import pairwise_l2_squared
 
@@ -24,6 +24,8 @@ class SoftDTW(torch.nn.Module):
         dist_func: Callable = None,
         use_cuda: bool = True,
         bandwidth: int = None,
+        max_threads_per_block: int = DEFAULT_MAX_THREADS_PER_BLOCK,
+        batch_chunk_size: int = None,
         ):
         """
         Args:
@@ -31,13 +33,28 @@ class SoftDTW(torch.nn.Module):
             dist_func (func): Distance function used in pointwise computation, default to L2 squared.
             use_cuda (bool): Flag to use GPU, default to True.
             bandwidth (int): Sakoe-Chiba type bandwith parameter, default to 0.
+            max_threads_per_block (int): CUDA launch width cap used for diagonal tiling.
+            batch_chunk_size (int): Optional batch chunking for the CUDA path.
         """
         super(SoftDTW, self).__init__()
         self.gamma = gamma
         self.bandwidth = 0 if bandwidth is None else float(bandwidth)
         self.dist_func = dist_func if dist_func is not None else pairwise_l2_squared
         self.use_cuda = use_cuda
+        self.max_threads_per_block = int(max_threads_per_block)
+        self.batch_chunk_size = None if batch_chunk_size is None else int(batch_chunk_size)
         self.dtw_func = SoftDTWcuda.apply if use_cuda else SoftDTWcpu.apply
+
+    def _apply_dtw(self, D: T, lengths: T):
+        if self.use_cuda:
+            return self.dtw_func(
+                D,
+                lengths,
+                self.gamma,
+                self.bandwidth,
+                self.max_threads_per_block,
+            )
+        return self.dtw_func(D, lengths, self.gamma, self.bandwidth)
 
     def forward(self, X: Union[T, PS], Y: Union[T, PS]):
         """Compute the soft-DTW value between X and Y.
@@ -50,8 +67,17 @@ class SoftDTW(torch.nn.Module):
             The soft-DTW distance between X and Y of size batch_size.
         """
         X, Y, XY_lengths = _prepare_input(X, Y)
-        XY_D = self.dist_func(X, Y)
-        dtw = self.dtw_func(XY_D, XY_lengths, self.gamma, self.bandwidth)
+
+        if self.use_cuda and self.batch_chunk_size is not None and X.shape[0] > self.batch_chunk_size:
+            outputs = []
+            for start in range(0, X.shape[0], self.batch_chunk_size):
+                end = start + self.batch_chunk_size
+                XY_D = self.dist_func(X[start:end], Y[start:end])
+                outputs.append(self._apply_dtw(XY_D, XY_lengths[start:end]))
+            dtw = torch.cat(outputs, dim=0)
+        else:
+            XY_D = self.dist_func(X, Y)
+            dtw = self._apply_dtw(XY_D, XY_lengths)
 
         return dtw
 

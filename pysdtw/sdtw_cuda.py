@@ -6,22 +6,22 @@ from torch.autograd import Function
 import math
 
 
-MAX_THREADS_PER_BLOCK = 1024
+DEFAULT_MAX_THREADS_PER_BLOCK = 256
 
 
 class SoftDTWcuda(Function):
     """CUDA implementation of the Soft-DTW algorithm.
     """
     @staticmethod
-    def forward(ctx, D, lengths, gamma, bandwidth):
+    def forward(ctx, D, lengths, gamma, bandwidth, max_threads_per_block):
         dev = D.device
         dtype = D.dtype
-        gamma = torch.cuda.FloatTensor([gamma])
-        bandwidth = torch.cuda.FloatTensor([bandwidth])
+        gamma = torch.tensor([gamma], device=dev, dtype=torch.float32)
+        bandwidth = torch.tensor([bandwidth], device=dev, dtype=torch.float32)
 
         B, M, N = D.shape
-        T = min(max(M, N), MAX_THREADS_PER_BLOCK)
-        n_passes = max(M, N) // MAX_THREADS_PER_BLOCK + 1
+        T = min(max(M, N), int(max_threads_per_block))
+        n_passes = (max(M, N) + T - 1) // T
         n_antidiag = M + N - 1
 
         R = torch.ones((B, M + 2, N + 2), device=dev, dtype=dtype) * math.inf
@@ -29,10 +29,11 @@ class SoftDTWcuda(Function):
 
         compute_softdtw_cuda[B, T](
             cuda.as_cuda_array(D.detach()), gamma.item(), bandwidth.item(),
-            cuda.as_cuda_array(lengths), n_passes, n_antidiag,
+            cuda.as_cuda_array(lengths), T, n_passes, n_antidiag,
             cuda.as_cuda_array(R)
             )
 
+        ctx.max_threads_per_block = int(max_threads_per_block)
         ctx.save_for_backward(D, R.clone(), lengths, gamma, bandwidth)
 
         Ms, Ns = lengths[:,0], lengths[:,1]
@@ -47,8 +48,8 @@ class SoftDTWcuda(Function):
         D, R, lengths, gamma, bandwidth = ctx.saved_tensors
 
         B, M, N = D.shape
-        T = min(max(M, N), MAX_THREADS_PER_BLOCK)
-        n_passes = max(M, N) // MAX_THREADS_PER_BLOCK + 1
+        T = min(max(M, N), ctx.max_threads_per_block)
+        n_passes = (max(M, N) + T - 1) // T
         n_antidiag = M + N - 1
 
         D_ = torch.zeros((B, M + 2, N + 2), dtype=dtype, device=dev)
@@ -63,14 +64,14 @@ class SoftDTWcuda(Function):
 
         compute_softdtw_backward_cuda[B, T](
             cuda.as_cuda_array(D_), cuda.as_cuda_array(R), 1.0 / gamma.item(), bandwidth.item(),
-            cuda.as_cuda_array(lengths), n_passes, n_antidiag,
+            cuda.as_cuda_array(lengths), T, n_passes, n_antidiag,
             cuda.as_cuda_array(E)
             )
 
         E = E[:, 1:M + 1, 1:N + 1]
-        return grad_output.view(-1, 1, 1).expand_as(E) * E, None, None, None
+        return grad_output.view(-1, 1, 1).expand_as(E) * E, None, None, None, None
 
-@cuda.jit
+@cuda.jit(max_register=64)
 def sakoe_chiba_condition(i, j, M, N, bandwidth):
     """Approximate Sakoe-Chiba band for non-squared matrix.
     """
@@ -80,8 +81,8 @@ def sakoe_chiba_condition(i, j, M, N, bandwidth):
     return (abs(i_sc - j_sc) > bandwidth > 0)
 
 
-@cuda.jit
-def compute_softdtw_cuda(D, gamma, bandwidth, mn, n_passes, n_antidiag, R):
+@cuda.jit(max_registers=64)
+def compute_softdtw_cuda(D, gamma, bandwidth, mn, thread_stride, n_passes, n_antidiag, R):
     inv_gamma = 1.0 / gamma
 
     Bi = cuda.blockIdx.x
@@ -91,8 +92,8 @@ def compute_softdtw_cuda(D, gamma, bandwidth, mn, n_passes, n_antidiag, R):
     for a in range(n_antidiag):
         for p in range(n_passes):
 
-            I = a - thread_id - p*MAX_THREADS_PER_BLOCK
-            J = thread_id + p*MAX_THREADS_PER_BLOCK
+            I = a - thread_id - p * thread_stride
+            J = thread_id + p * thread_stride
 
             if (I + J == a) and (I < Mi and J < Ni) and (I > -1):
                 i, j = I + 1, J + 1
@@ -110,8 +111,8 @@ def compute_softdtw_cuda(D, gamma, bandwidth, mn, n_passes, n_antidiag, R):
         cuda.syncthreads()
 
 
-@cuda.jit
-def compute_softdtw_backward_cuda(D, R, inv_gamma, bandwidth, mn, n_passes, n_antidiag, E):
+@cuda.jit(max_registers=64)
+def compute_softdtw_backward_cuda(D, R, inv_gamma, bandwidth, mn, thread_stride, n_passes, n_antidiag, E):
     Bi = cuda.blockIdx.x
     Mi, Ni = mn[Bi]
     thread_id = cuda.threadIdx.x
@@ -119,8 +120,8 @@ def compute_softdtw_backward_cuda(D, R, inv_gamma, bandwidth, mn, n_passes, n_an
     for a in range(n_antidiag):
         rev_a = n_antidiag - a - 1
         for p in range(n_passes):
-            I = rev_a - thread_id - p*MAX_THREADS_PER_BLOCK
-            J = thread_id + p*MAX_THREADS_PER_BLOCK
+            I = rev_a - thread_id - p * thread_stride
+            J = thread_id + p * thread_stride
 
             if (I + J == rev_a) and (I < Mi and J < Ni) and (I > -1):
                 i, j = I + 1, J + 1
